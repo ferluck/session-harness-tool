@@ -1,0 +1,569 @@
+#!/usr/bin/env python3
+"""Session manager for AI coding harnesses (OpenCode, Claude Code, Codex, Gemini).
+
+Usage:
+    session launch <harness> <name> [directory]
+    session register <harness> <session_id> <name> <directory>
+    session list [-a|--all]
+    session resume <session_id>
+"""
+
+import argparse
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+DEFAULT_BASE_DIR = Path.home() / "prj" / "harness-sessions"
+
+
+def load_env_file(path):
+    """Load simple KEY=VALUE pairs from a .env file without external dependencies."""
+    if not path.is_file():
+        return {}
+
+    values = {}
+    with path.open("r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+
+            key, value = line.split("=", 1)
+            key = key.strip()
+            value = value.strip().strip("\"'")
+            if key:
+                values[key] = value
+    return values
+
+
+def configured_base_dir():
+    """Return the configured session storage directory."""
+    env_file = load_env_file(SCRIPT_DIR / ".env")
+    configured = (
+        os.environ.get("SESSION_BASE_DIR")
+        or env_file.get("SESSION_BASE_DIR")
+        or str(DEFAULT_BASE_DIR)
+    )
+    return Path(configured).expanduser()
+
+
+BASE_DIR = configured_base_dir()
+DB_PATH = BASE_DIR / "sessions.db"
+
+HARNESSES = ("opencode", "claude", "codex", "gemini")
+
+# Regex patterns to capture session ID from harness exit output
+SESSION_ID_PATTERNS = {
+    "opencode": re.compile(r"opencode\s+-s\s+(ses_\w+)"),
+    "claude": re.compile(r"claude\s+--resume\s+([\w-]+)"),
+    "codex": re.compile(r"codex\s+resume\s+([\w-]+)"),
+    "gemini": re.compile(r"gemini\s+(?:--resume|-r)\s+([\w-]+)"),
+}
+
+
+def get_db():
+    """Get a database connection, creating the DB and table if needed."""
+    BASE_DIR.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(DB_PATH))
+    conn.row_factory = sqlite3.Row
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS sessions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            harness TEXT NOT NULL,
+            session_id TEXT,
+            name TEXT NOT NULL,
+            directory TEXT NOT NULL,
+            durable INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+    """)
+    # Migration: add durable column if missing (existing rows get durable=1)
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(sessions)").fetchall()]
+    if "durable" not in cols:
+        conn.execute("ALTER TABLE sessions ADD COLUMN durable INTEGER NOT NULL DEFAULT 1")
+    conn.commit()
+    return conn
+
+
+def strip_ansi(text):
+    """Remove ANSI escape codes from text."""
+    return re.sub(r"\x1b\[[0-9;]*[a-zA-Z]|\x1b\].*?\x07|\x1b[^[]", "", text)
+
+
+def normalize_session_id_query(session_id):
+    """Normalize IDs copied from truncated list output."""
+    return session_id[:-2] if session_id.endswith("..") else session_id
+
+
+def cmd_launch(args):
+    """Launch a new session in a harness."""
+    harness = args.harness
+    name = args.name
+
+    if harness not in HARNESSES:
+        print(f"Error: harness must be one of: {', '.join(HARNESSES)}", file=sys.stderr)
+        sys.exit(1)
+
+    # Determine target directory
+    harness_dir = BASE_DIR / harness
+    if args.directory:
+        directory = Path(args.directory).expanduser()
+        if directory.is_absolute():
+            session_dir = directory
+        else:
+            session_dir = harness_dir / directory
+        durable = 1
+    else:
+        session_dir = harness_dir / str(uuid.uuid4())
+        durable = 0
+
+    session_dir.mkdir(parents=True, exist_ok=True)
+
+    # Prepare capture file
+    capture_file = tempfile.NamedTemporaryFile(
+        prefix="session_capture_", suffix=".txt", delete=False
+    )
+    capture_path = capture_file.name
+    capture_file.close()
+
+    # Build the harness command
+    if harness == "opencode":
+        harness_cmd = "opencode"
+    elif harness == "claude":
+        harness_cmd = "claude"
+    elif harness == "codex":
+        harness_cmd = "codex"
+    elif harness == "gemini":
+        harness_cmd = "gemini"
+
+    # Use 'script' to capture output while keeping interactive TUI
+    script_cmd = [
+        "script", "-qec", harness_cmd, "--force", capture_path
+    ]
+
+    print(f"Launching {harness} in: {session_dir}")
+    print(f"Session name: {name}")
+    print()
+
+    # Run the harness
+    try:
+        result = subprocess.run(script_cmd, cwd=str(session_dir))
+    except KeyboardInterrupt:
+        pass
+
+    # Parse session ID from captured output
+    session_id = None
+    try:
+        with open(capture_path, "r", errors="replace") as f:
+            # Read the last 4KB — session ID is at the end
+            f.seek(0, 2)
+            file_size = f.tell()
+            read_size = min(file_size, 4096)
+            f.seek(file_size - read_size)
+            tail = f.read()
+
+        clean_tail = strip_ansi(tail)
+        pattern = SESSION_ID_PATTERNS[harness]
+        match = pattern.search(clean_tail)
+        if match:
+            session_id = match.group(1)
+    except (IOError, OSError):
+        pass
+    finally:
+        # Clean up capture file
+        try:
+            os.unlink(capture_path)
+        except OSError:
+            pass
+
+    # Only store if we captured a session ID (otherwise it was an empty/aborted session)
+    if not session_id:
+        print()
+        print("No session ID captured (empty session). Not recording.")
+        # Remove directory if scratch and empty
+        if not durable and session_dir.is_dir():
+            import shutil
+            shutil.rmtree(session_dir)
+        return
+
+    # Store in database
+    now = datetime.now(timezone.utc).isoformat()
+    conn = get_db()
+    conn.execute(
+        """INSERT INTO sessions (harness, session_id, name, directory, durable, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+        (harness, session_id, name, str(session_dir), durable, now, now),
+    )
+    conn.commit()
+    conn.close()
+
+    # Report result
+    print()
+    print(f"Session recorded: {name} ({session_id})")
+
+
+def cmd_register(args):
+    """Register an existing session."""
+    harness = args.harness
+    session_id = args.session_id
+    name = args.name
+    directory = str(Path(args.directory).resolve())
+
+    if harness not in HARNESSES:
+        print(f"Error: harness must be one of: {', '.join(HARNESSES)}", file=sys.stderr)
+        sys.exit(1)
+
+    if not Path(directory).is_dir():
+        print(f"Warning: directory does not exist: {directory}", file=sys.stderr)
+
+    now = datetime.now(timezone.utc).isoformat()
+    conn = get_db()
+
+    # Check for duplicate session_id
+    existing = conn.execute(
+        "SELECT id FROM sessions WHERE session_id = ?", (session_id,)
+    ).fetchone()
+    if existing:
+        print(f"Error: session {session_id} is already registered.", file=sys.stderr)
+        sys.exit(1)
+
+    conn.execute(
+        """INSERT INTO sessions (harness, session_id, name, directory, durable, created_at, updated_at)
+           VALUES (?, ?, ?, ?, 1, ?, ?)""",
+        (harness, session_id, name, directory, now, now),
+    )
+    conn.commit()
+    conn.close()
+
+    print(f"Registered: {name} ({harness}/{session_id})")
+    print(f"  Directory: {directory}")
+
+
+def cmd_list(args):
+    """List tracked sessions."""
+    conn = get_db()
+
+    limit_clause = "" if args.all else "LIMIT 20"
+
+    # Fetch durable sessions
+    durable_rows = conn.execute(f"""
+        SELECT harness, session_id, name, directory, updated_at
+        FROM sessions
+        WHERE durable = 1
+        ORDER BY updated_at DESC
+        {limit_clause}
+    """).fetchall()
+
+    # Fetch scratch sessions
+    scratch_rows = conn.execute(f"""
+        SELECT harness, session_id, name, directory, updated_at
+        FROM sessions
+        WHERE durable = 0
+        ORDER BY updated_at DESC
+        {limit_clause}
+    """).fetchall()
+
+    conn.close()
+
+    if not durable_rows and not scratch_rows:
+        print("No sessions tracked yet.")
+        print("Use 'session launch' to start a new one or 'session register' to add existing ones.")
+        return
+
+    def format_row(row):
+        sid = row["session_id"] or "(none)"
+
+        name = row["name"]
+        if len(name) > 30:
+            name = name[:28] + ".."
+
+        directory = row["directory"]
+        home = str(Path.home())
+        if directory.startswith(home):
+            directory = "~" + directory[len(home):]
+
+        try:
+            dt = datetime.fromisoformat(row["updated_at"])
+            updated = dt.strftime("%Y-%m-%d %H:%M")
+        except (ValueError, TypeError):
+            updated = row["updated_at"] or ""
+
+        return (row["harness"], sid, name, directory, updated)
+
+    durable_formatted = [format_row(r) for r in durable_rows]
+    scratch_formatted = [format_row(r) for r in scratch_rows]
+    all_formatted = durable_formatted + scratch_formatted
+
+    # Column headers
+    h_harness = "HARNESS"
+    h_sid = "SESSION_ID"
+    h_name = "NAME"
+    h_dir = "DIRECTORY"
+    h_updated = "UPDATED"
+
+    # Calculate column widths from all rows
+    widths = [
+        max(len(h_harness), max((len(r[0]) for r in all_formatted), default=0)),
+        max(len(h_sid), max((len(r[1]) for r in all_formatted), default=0)),
+        max(len(h_name), max((len(r[2]) for r in all_formatted), default=0)),
+        max(len(h_dir), max((len(r[3]) for r in all_formatted), default=0)),
+        max(len(h_updated), max((len(r[4]) for r in all_formatted), default=0)),
+    ]
+
+    def print_header():
+        header = f"{h_harness:<{widths[0]}}  {h_sid:<{widths[1]}}  {h_name:<{widths[2]}}  {h_dir:<{widths[3]}}  {h_updated:<{widths[4]}}"
+        print(header)
+        print("-" * len(header))
+
+    def print_rows(rows):
+        for row in rows:
+            print(f"{row[0]:<{widths[0]}}  {row[1]:<{widths[1]}}  {row[2]:<{widths[2]}}  {row[3]:<{widths[3]}}  {row[4]:<{widths[4]}}")
+
+    total_width = sum(widths) + 8  # 4 gaps of 2 spaces
+
+    # Print durable sessions
+    if durable_formatted:
+        print_header()
+        print_rows(durable_formatted)
+
+    # Print separator and scratch sessions
+    if scratch_formatted:
+        if durable_formatted:
+            print()
+            print(f"{'~ scratch ~':^{total_width}}")
+            print()
+        print_header()
+        print_rows(scratch_formatted)
+
+
+def cmd_resume(args):
+    """Resume an existing session."""
+    session_id = normalize_session_id_query(args.session_id)
+
+    conn = get_db()
+
+    # Try exact match first, then partial
+    row = conn.execute(
+        "SELECT * FROM sessions WHERE session_id = ?", (session_id,)
+    ).fetchone()
+
+    if not row:
+        # Try partial match
+        rows = conn.execute(
+            "SELECT * FROM sessions WHERE session_id LIKE ?",
+            (f"%{session_id}%",),
+        ).fetchall()
+        if len(rows) == 1:
+            row = rows[0]
+        elif len(rows) > 1:
+            print(f"Error: multiple sessions match '{session_id}':", file=sys.stderr)
+            for r in rows:
+                print(f"  {r['session_id']}  {r['name']}", file=sys.stderr)
+            conn.close()
+            sys.exit(1)
+        else:
+            print(f"Error: no session found matching '{session_id}'", file=sys.stderr)
+            conn.close()
+            sys.exit(1)
+
+    harness = row["harness"]
+    directory = row["directory"]
+    sid = row["session_id"]
+
+    if not sid:
+        print(f"Error: session '{row['name']}' has no session ID recorded.", file=sys.stderr)
+        conn.close()
+        sys.exit(1)
+
+    if not Path(directory).is_dir():
+        print(f"Error: directory no longer exists: {directory}", file=sys.stderr)
+        conn.close()
+        sys.exit(1)
+
+    # Update timestamp
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        "UPDATE sessions SET updated_at = ? WHERE id = ?", (now, row["id"])
+    )
+    conn.commit()
+    conn.close()
+
+    print(f"Resuming: {row['name']} ({harness}/{sid})")
+    print(f"Directory: {directory}")
+    print()
+
+    # Change to directory and exec the harness
+    os.chdir(directory)
+    if harness == "opencode":
+        os.execvp("opencode", ["opencode", "-s", sid])
+    elif harness == "claude":
+        os.execvp("claude", ["claude", "--resume", sid])
+    elif harness == "codex":
+        os.execvp("codex", ["codex", "resume", sid])
+    elif harness == "gemini":
+        os.execvp("gemini", ["gemini", "--resume", sid])
+
+
+def cmd_remove(args):
+    """Remove a session from the registry."""
+    import shutil
+
+    session_id = normalize_session_id_query(args.session_id)
+    conn = get_db()
+
+    # Find session (exact or partial match)
+    row = conn.execute(
+        "SELECT * FROM sessions WHERE session_id = ?", (session_id,)
+    ).fetchone()
+
+    if not row:
+        rows = conn.execute(
+            "SELECT * FROM sessions WHERE session_id LIKE ?",
+            (f"%{session_id}%",),
+        ).fetchall()
+        if len(rows) == 1:
+            row = rows[0]
+        elif len(rows) > 1:
+            print(f"Error: multiple sessions match '{session_id}':", file=sys.stderr)
+            for r in rows:
+                print(f"  {r['session_id']}  {r['name']}", file=sys.stderr)
+            conn.close()
+            sys.exit(1)
+        else:
+            print(f"Error: no session found matching '{session_id}'", file=sys.stderr)
+            conn.close()
+            sys.exit(1)
+
+    name = row["name"]
+    directory = row["directory"]
+    is_scratch = row["durable"] == 0
+
+    # Remove directory if scratch
+    if is_scratch and Path(directory).is_dir():
+        if not args.force:
+            answer = input(f"Delete scratch directory {directory}? [y/N] ").strip().lower()
+            if answer != "y":
+                print("Aborted.")
+                conn.close()
+                return
+        shutil.rmtree(directory)
+        print(f"Removed directory: {directory}")
+
+    # Remove from DB
+    conn.execute("DELETE FROM sessions WHERE id = ?", (row["id"],))
+    conn.commit()
+    conn.close()
+
+    print(f"Removed: {name} ({row['harness']}/{row['session_id']})")
+
+
+def cmd_scratch_purge(args):
+    """Remove all scratch sessions and their directories."""
+    import shutil
+
+    conn = get_db()
+    rows = conn.execute(
+        "SELECT * FROM sessions WHERE durable = 0 ORDER BY updated_at DESC"
+    ).fetchall()
+
+    if not rows:
+        print("No scratch sessions to purge.")
+        conn.close()
+        return
+
+    print(f"Found {len(rows)} scratch session(s):")
+    for row in rows:
+        print(f"  {row['harness']}/{row['session_id'] or '(no id)'}  {row['name']}  {row['directory']}")
+
+    if not args.force:
+        answer = input(f"\nDelete all {len(rows)} scratch sessions and their directories? [y/N] ").strip().lower()
+        if answer != "y":
+            print("Aborted.")
+            conn.close()
+            return
+
+    removed = 0
+    for row in rows:
+        directory = row["directory"]
+        if Path(directory).is_dir():
+            shutil.rmtree(directory)
+        conn.execute("DELETE FROM sessions WHERE id = ?", (row["id"],))
+        removed += 1
+
+    conn.commit()
+    conn.close()
+    print(f"Purged {removed} scratch session(s).")
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog="session",
+        description="Session manager for AI coding harnesses.",
+    )
+    subparsers = parser.add_subparsers(dest="command")
+
+    # launch
+    p_launch = subparsers.add_parser("launch", help="Launch a new session")
+    p_launch.add_argument("harness", choices=HARNESSES, help="Harness to use")
+    p_launch.add_argument("name", help="Session name")
+    p_launch.add_argument("directory", nargs="?", help="Directory name (random UUID if omitted)")
+
+    # register
+    p_register = subparsers.add_parser("register", help="Register an existing session")
+    p_register.add_argument("harness", choices=HARNESSES, help="Harness used")
+    p_register.add_argument("session_id", help="Session ID from the harness")
+    p_register.add_argument("name", help="Session name")
+    p_register.add_argument("directory", help="Directory where the session was used")
+
+    # list
+    p_list = subparsers.add_parser("list", help="List tracked sessions")
+    p_list.add_argument("-a", "--all", action="store_true", help="Show all sessions")
+
+    # resume
+    p_resume = subparsers.add_parser("resume", help="Resume a tracked session")
+    p_resume.add_argument("session_id", help="Session ID (or partial match)")
+
+    # remove
+    p_remove = subparsers.add_parser("remove", help="Remove a session from the registry")
+    p_remove.add_argument("session_id", help="Session ID (or partial match)")
+    p_remove.add_argument("-f", "--force", action="store_true", help="Skip confirmation for directory deletion")
+
+    # scratch purge
+    p_scratch = subparsers.add_parser("scratch", help="Manage scratch sessions")
+    scratch_sub = p_scratch.add_subparsers(dest="scratch_command")
+    p_purge = scratch_sub.add_parser("purge", help="Remove all scratch sessions and their directories")
+    p_purge.add_argument("-f", "--force", action="store_true", help="Skip confirmation")
+
+    args = parser.parse_args()
+
+    if args.command == "launch":
+        cmd_launch(args)
+    elif args.command == "register":
+        cmd_register(args)
+    elif args.command == "list":
+        cmd_list(args)
+    elif args.command == "resume":
+        cmd_resume(args)
+    elif args.command == "remove":
+        cmd_remove(args)
+    elif args.command == "scratch":
+        if args.scratch_command == "purge":
+            cmd_scratch_purge(args)
+        else:
+            p_scratch.print_help()
+            sys.exit(1)
+    else:
+        parser.print_help()
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
