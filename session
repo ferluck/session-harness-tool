@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Session manager for AI coding harnesses (OpenCode, Claude Code, Codex, Gemini).
+"""Session manager for AI coding harnesses (OpenCode, Claude Code, Codex, Gemini, Antigravity).
 
 Usage:
     session launch <harness> <name> [directory]
@@ -57,7 +57,11 @@ def configured_base_dir():
 BASE_DIR = configured_base_dir()
 DB_PATH = BASE_DIR / "sessions.db"
 
-HARNESSES = ("opencode", "claude", "codex", "gemini")
+HARNESSES = ("opencode", "claude", "codex", "gemini", "antigravity")
+HARNESS_ALIASES = {
+    "agy": "antigravity",
+}
+HARNESS_CHOICES = HARNESSES + tuple(HARNESS_ALIASES)
 
 # Regex patterns to capture session ID from harness exit output
 SESSION_ID_PATTERNS = {
@@ -65,6 +69,7 @@ SESSION_ID_PATTERNS = {
     "claude": re.compile(r"claude\s+--resume\s+([\w-]+)"),
     "codex": re.compile(r"codex\s+resume\s+([\w-]+)"),
     "gemini": re.compile(r"gemini\s+(?:--resume|-r)\s+([\w-]+)"),
+    "antigravity": re.compile(r"agy\s+--conversation(?:=|\s+)([\w-]+)"),
 }
 
 
@@ -103,9 +108,14 @@ def normalize_session_id_query(session_id):
     return session_id[:-2] if session_id.endswith("..") else session_id
 
 
+def normalize_harness(harness):
+    """Return the canonical harness name for aliases."""
+    return HARNESS_ALIASES.get(harness, harness)
+
+
 def cmd_launch(args):
     """Launch a new session in a harness."""
-    harness = args.harness
+    harness = normalize_harness(args.harness)
     name = args.name
 
     if harness not in HARNESSES:
@@ -143,6 +153,8 @@ def cmd_launch(args):
         harness_cmd = "codex"
     elif harness == "gemini":
         harness_cmd = "gemini"
+    elif harness == "antigravity":
+        harness_cmd = "agy"
 
     # Use 'script' to capture output while keeping interactive TUI
     script_cmd = [
@@ -212,7 +224,7 @@ def cmd_launch(args):
 
 def cmd_register(args):
     """Register an existing session."""
-    harness = args.harness
+    harness = normalize_harness(args.harness)
     session_id = args.session_id
     name = args.name
     directory = str(Path(args.directory).resolve())
@@ -410,6 +422,8 @@ def cmd_resume(args):
         os.execvp("codex", ["codex", "resume", sid])
     elif harness == "gemini":
         os.execvp("gemini", ["gemini", "--resume", sid])
+    elif harness == "antigravity":
+        os.execvp("agy", ["agy", "--conversation", sid])
 
 
 def cmd_remove(args):
@@ -512,13 +526,13 @@ def main():
 
     # launch
     p_launch = subparsers.add_parser("launch", help="Launch a new session")
-    p_launch.add_argument("harness", choices=HARNESSES, help="Harness to use")
+    p_launch.add_argument("harness", choices=HARNESS_CHOICES, help="Harness to use")
     p_launch.add_argument("name", help="Session name")
     p_launch.add_argument("directory", nargs="?", help="Directory name (random UUID if omitted)")
 
     # register
     p_register = subparsers.add_parser("register", help="Register an existing session")
-    p_register.add_argument("harness", choices=HARNESSES, help="Harness used")
+    p_register.add_argument("harness", choices=HARNESS_CHOICES, help="Harness used")
     p_register.add_argument("session_id", help="Session ID from the harness")
     p_register.add_argument("name", help="Session name")
     p_register.add_argument("directory", help="Directory where the session was used")

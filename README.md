@@ -1,6 +1,6 @@
 # session
 
-A CLI tool for managing sessions across multiple AI coding harnesses (OpenCode, Claude Code, Codex, Gemini).
+A CLI tool for managing sessions across multiple AI coding harnesses (OpenCode, Claude Code, Codex, Gemini, Antigravity).
 
 ## Overview
 
@@ -14,6 +14,9 @@ A CLI tool for managing sessions across multiple AI coding harnesses (OpenCode, 
 | claude | `claude` | `claude --resume <session_id>` |
 | codex | `codex` | `codex resume <session_id>` |
 | gemini | `gemini` | `gemini --resume <session_id>` |
+| antigravity | `agy` | `agy --conversation <session_id>` |
+
+`agy` is accepted as an alias for `antigravity` in `launch` and `register`.
 
 ## Installation
 
@@ -53,6 +56,8 @@ Launch a new session in a harness. Captures the session ID from the harness exit
 session launch opencode "my feature work" my-feature
 session launch codex "existing project" /storage/prj/my-project
 session launch gemini "gemini project" /storage/prj/my-project
+session launch antigravity "antigravity project" /storage/prj/my-project
+session launch agy "antigravity project" /storage/prj/my-project
 session launch codex "quick fix"  # scratch session
 ```
 
@@ -64,6 +69,7 @@ Register an existing session that was started outside of this tool.
 session register opencode ses_abc123 "existing work" /path/to/project
 session register codex some-uuid-id "codex session" /path/to/dir
 session register gemini some-uuid-id "gemini session" /path/to/dir
+session register antigravity some-uuid-id "antigravity session" /path/to/dir
 ```
 
 ### `session list [-a|--all]`
@@ -115,6 +121,7 @@ When `session launch` runs a harness, it wraps the process with `script(1)` to c
 - **claude**: matches `claude --resume <uuid>`
 - **codex**: matches `codex resume <id>`
 - **gemini**: matches `gemini --resume <id>` or `gemini -r <id>`
+- **antigravity**: matches `agy --conversation <id>`
 
 If no session ID is captured (e.g., the session was aborted immediately), nothing is recorded.
 
@@ -125,7 +132,7 @@ Sessions are stored in SQLite at `~/prj/harness-sessions/sessions.db` with the s
 | Column | Type | Description |
 |--------|------|-------------|
 | id | INTEGER | Auto-increment primary key |
-| harness | TEXT | opencode, claude, codex, or gemini |
+| harness | TEXT | opencode, claude, codex, gemini, or antigravity |
 | session_id | TEXT | ID from the harness |
 | name | TEXT | User-provided session name |
 | directory | TEXT | Working directory path |
